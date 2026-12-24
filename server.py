@@ -26,6 +26,9 @@ HERE = Path(__file__).parent
 DATA = Path(os.environ.get("LLARRATOR_DATA", HERE / "library"))
 DATA.mkdir(parents=True, exist_ok=True)
 EXPORTS = Path(os.environ.get("LLARRATOR_EXPORTS", HERE / "exports"))
+LIBRARY = Path(os.environ["LLARRATOR_LIBRARY"]) if os.environ.get("LLARRATOR_LIBRARY") else None
+LIBRARY_EVERY = int(os.environ.get("LIBRARY_SCAN_SECONDS", 60))
+READABLE = {".epub": 0, ".txt": 1, ".pdf": 2}
 STARTER = HERE / "starter"
 WEB = HERE / "web"
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png",
@@ -379,6 +382,7 @@ class Library:
     def __init__(self):
         self.lock, self.file, self.books = threading.RLock(), DATA / "library.json", {}
         self.index = read_json(self.file, {})
+        self.root, self.offline = LIBRARY, False  # offline: the folder has no books in it, or can't be reached
         for bid, m in self.index.items():  # books added by an earlier version
             if "chars" not in m:
                 m["chars"] = self.sizes(self.get(bid))
@@ -392,12 +396,15 @@ class Library:
     def save(self):
         write_json(self.file, self.index)
 
-    def add(self, name, data):
+    def add(self, name, data, source=None):
         bid = hashlib.sha256(data).hexdigest()[:16]
         with self.lock:
             new, art = bid not in self.index, DATA / f"{bid}.jpg"
             if new:
-                self.shelve(bid, parse(name, data))
+                self.shelve(bid, parse(name, data), source)
+            elif source and not self.index[bid].get("source"):
+                self.index[bid]["source"] = source
+                self.save()
             if not art.exists():
                 if jpg := cover(data):
                     art.write_bytes(jpg)
@@ -405,10 +412,12 @@ class Library:
                     threading.Thread(target=self.find_cover, args=(bid,), daemon=True).start()
             return {"id": bid, "new": new, "title": self.index[bid]["title"]}
 
-    def shelve(self, bid, b):
+    def shelve(self, bid, b, source=None):
         write_json(DATA / f"{bid}.json", b)
         self.index[bid] = {"title": b["title"], "author": b["author"], "counts": [len(c["sents"]) for c in b["chapters"]],
                            "chars": self.sizes(b), "added": time.time(), "fixes": {}}
+        if source:
+            self.index[bid]["source"] = source
         self.save()
 
     def stock(self):
@@ -487,11 +496,99 @@ class Library:
 
     def remove(self, bid):
         with self.lock:
-            del self.index[bid]
+            m = self.index.pop(bid)
             self.books.pop(bid, None)
             self.save()
             for ext in ("json", "jpg", "first.jpg"):
                 (DATA / f"{bid}.{ext}").unlink(missing_ok=True)
+            if m.get("source") and not m.get("missing"):  # a scanned book stays gone until that file leaves the folder
+                skipped = read_json(DATA / "skipped.json", [])
+                if m["source"] not in skipped:
+                    write_json(DATA / "skipped.json", [*skipped, m["source"]])
+
+    def remove_missing(self, bids):
+        """Remove these books, except any whose file has come back since the page was drawn."""
+        with self.lock:
+            gone = [b for b in dict.fromkeys(bids) if self.index.get(b, {}).get("missing") and not self.returned(b)]
+            for bid in gone:
+                self.remove(bid)
+            return gone
+
+    def returned(self, bid):
+        try:
+            return bool(self.root) and hashlib.sha256((self.root / self.index[bid]["source"]).read_bytes()).hexdigest()[:16] == bid
+        except OSError:
+            return False
+
+    def scan(self, root=None):
+        """Bring in one book from each folder of LLARRATOR_LIBRARY. EPUB first, then TXT, then PDF.
+
+        A book whose file is gone stays on the shelf, marked as missing."""
+        root = self.root = Path(root) if root else LIBRARY
+        if not root:
+            return 0
+        skipped = set(read_json(DATA / "skipped.json", []))
+        seen, files, added = set(), {}, 0
+        for folder, _, names in os.walk(root):
+            pick = self.pick(Path(folder), names)
+            if not pick:
+                continue
+            rel = pick.relative_to(root).as_posix()
+            seen.add(rel)
+            if rel in skipped:
+                continue
+            try:
+                data = pick.read_bytes()
+                files[rel] = hashlib.sha256(data).hexdigest()[:16]
+                if len(data) > MAX_UPLOAD:
+                    raise BookError("That file is too large.")
+                if self.add(pick.name, data, rel)["new"]:
+                    added += 1
+            except Exception as e:
+                print("library skip:", rel, e, file=sys.stderr, flush=True)
+        self.mark(root, files)
+        self.offline = not seen
+        if seen:  # an empty folder is more likely a disconnected drive, so what was removed is remembered
+            with self.lock:
+                write_json(DATA / "skipped.json", [p for p in read_json(DATA / "skipped.json", []) if p in seen])
+        if added:
+            print(f"Library: added {added} book{'s' if added != 1 else ''} from {root}", flush=True)
+        return added
+
+    def mark(self, root, files):
+        """Note which scanned books have lost their file, and follow the ones that moved. files: {path: book id}"""
+        now = {bid: rel for rel, bid in files.items()}
+        with self.lock:
+            before = json.dumps(self.index)
+            for bid, m in self.index.items():
+                if not m.get("source"):
+                    continue
+                here = files[m["source"]] == bid if m["source"] in files else os.path.isfile(root / m["source"])
+                if not here and bid in now:
+                    m["source"], here = now[bid], True
+                m.pop("missing", None)
+                if not here:
+                    m["missing"] = True
+            if json.dumps(self.index) != before:
+                self.save()
+
+    @staticmethod
+    def pick(folder, names):
+        found = []
+        for name in names:
+            path = folder / name
+            ext = path.suffix.lower()
+            if ext in READABLE and path.is_file():
+                found.append((READABLE[ext], -path.stat().st_size, name.lower(), path))
+        return min(found)[-1] if found else None
+
+    def watch(self):
+        while True:
+            try:
+                self.scan()
+            except Exception as e:
+                print("library scan failed:", repr(e), file=sys.stderr, flush=True)
+            time.sleep(LIBRARY_EVERY)
 
 
 class User:
@@ -583,7 +680,7 @@ class User:
                 rest = sum(m["chars"][p["ch"] + 1:]) + m["chars"][p["ch"]] * (1 - p["s"] / m["counts"][p["ch"]])
                 pace = speaker.pace.get(p["voice"], 15) * p["speed"]
                 out.append({"id": i, **{k: m[k] for k in ("title", "author", "added", "fixes")}, **{k: p[k] for k in ("played", "finished", "voice", "speed")},
-                            "cover": library.art(i), "done": 1 if p["finished"] else 1 - rest / max(1, sum(m["chars"])),
+                            "cover": library.art(i), "missing": m["source"] if m.get("missing") else "", "done": 1 if p["finished"] else 1 - rest / max(1, sum(m["chars"])),
                             "left": rest / pace, "length": sum(m["chars"]) / pace, "export": export_name(m).exists()})
             return out
 
@@ -788,7 +885,7 @@ class Handler(BaseHTTPRequestHandler):
             mine.adopt()
 
         if m == "GET" and path == "/api/home":
-            return self.reply({"me": {"name": me["name"], "owner": me["owner"]}, "books": mine.listing(), "stats": mine.stats(), "settings": mine.data["settings"], "export": exporter.state,
+            return self.reply({"me": {"name": me["name"], "owner": me["owner"]}, "books": mine.listing(), "stats": mine.stats(), "settings": mine.data["settings"], "export": exporter.state, "offline": library.offline,
                                "voices": [{"id": k, "label": v[2], "group": v[3], "source": v[4]} for k, v in VOICES.items() if voices.have(v[0])]})
         if m == "GET" and path == "/api/preview":
             return self.reply(speaker.preview(q["voice"], q["expression"]), "audio/wav")
@@ -804,6 +901,14 @@ class Handler(BaseHTTPRequestHandler):
         if m == "POST" and path == "/api/books":
             data = self.body()
             return self.reply(library.add(unquote(self.headers.get("X-Name", "")), data))
+        if m == "POST" and path == "/api/books/remove-missing":
+            bids = [str(b) for b in json.loads(self.body())["books"]]
+            if owner_only() is not True:
+                return
+            gone = library.remove_missing(bids)
+            if exporter.state.get("book") in gone:
+                exporter.stop()
+            return self.reply({"removed": gone})
         if r := re.fullmatch(r"/api/books/([0-9a-f]{16})(?:/(progress|edit|details|export|cover|covers|download))?", path):
             bid, what = r[1], r[2]
             meta = library.index[bid]
@@ -920,6 +1025,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if os.environ.get("STARTER_BOOKS", "1") != "0":
         threading.Thread(target=library.stock, daemon=True).start()
+    if LIBRARY:
+        threading.Thread(target=library.watch, daemon=True).start()
     threading.Thread(target=voices.fill, args=([v[0] for v in VOICES.values()],), daemon=True).start()
     for f in SPEECH.glob("*.tmp"):  # left behind if the power went out
         f.unlink()
